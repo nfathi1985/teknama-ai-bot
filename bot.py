@@ -102,7 +102,7 @@ def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> 
 - "takeaway": یک خط کوتاه با عنوان "فایده برای مخاطب داخل و خارج: ..." (بدون تگ HTML)
 """
     response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
+        model="gemini-3.8-flash",
         contents=prompt,
         config={"response_mime_type": "application/json"},
     )
