@@ -1,8 +1,10 @@
 import hashlib
+import html
 import json
 import os
 import re
 from pathlib import Path
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import feedparser
 import requests
@@ -32,21 +34,56 @@ def url_hash(url: str) -> str:
     return hashlib.sha256(url.strip().encode("utf-8")).hexdigest()
 
 
+def clean_url(url: str) -> str:
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parts = urlsplit(raw)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return raw
+    drop_prefixes = ("utm_", "fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref", "source")
+    kept_query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if not k.lower().startswith(drop_prefixes)
+    ]
+    return urlunsplit(
+        (parts.scheme.lower(), parts.netloc.lower(), parts.path, urlencode(kept_query), "")
+    )
+
+
+def shorten_display_url(url: str) -> str:
+    cleaned = clean_url(url)
+    if not cleaned:
+        return ""
+    try:
+        resp = requests.get(
+            "https://is.gd/create.php",
+            params={"format": "simple", "url": cleaned},
+            timeout=8,
+        )
+        if resp.status_code == 200 and resp.text.startswith("http"):
+            return resp.text.strip()
+    except requests.RequestException:
+        pass
+    return cleaned
+
+
 def extract_rss_image(entry) -> str | None:
     if hasattr(entry, "media_content") and entry.media_content:
         url = entry.media_content[0].get("url")
         if url:
-            return url
+            return clean_url(url)
     if hasattr(entry, "media_thumbnail") and entry.media_thumbnail:
         url = entry.media_thumbnail[0].get("url")
         if url:
-            return url
+            return clean_url(url)
     for link in getattr(entry, "links", []):
         if link.get("type", "").startswith("image/") and link.get("href"):
-            return link["href"]
+            return clean_url(link["href"])
     summary = getattr(entry, "summary", "")
     match = re.search(r'<img[^>]+src=["\']([^"\']+)["\']', summary)
-    return match.group(1) if match else None
+    return clean_url(match.group(1)) if match else None
 
 
 def search_pexels_image(query: str, api_key: str | None) -> str | None:
@@ -76,7 +113,9 @@ def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> 
 لینک: {link}
 
 خروجی را دقیقاً به صورت JSON با کلیدهای زیر بده:
-- "caption": متن پست (حداکثر ۸۵۰ کاراکتر؛ شامل تیتر جذاب، ۳ نکته کلیدی کوتاه با بولت، یک خط "فایده برای مخاطب داخل و خارج"، و ذکر منبع)
+- "title": تیتر کوتاه و جذاب (حداکثر ۹۰ کاراکتر، بدون تگ HTML)
+- "body": ۳ نکته کلیدی کوتاه با بولت "• " (بدون تگ HTML)
+- "takeaway": یک خط کوتاه با عنوان "فایده برای مخاطب داخل و خارج: ..." (بدون تگ HTML)
 - "image_query": یک عبارت انگلیسی ۲ تا ۴ کلمه‌ای برای جستجوی عکس مرتبط در Pexels
 """
     response = client.models.generate_content(
@@ -87,20 +126,57 @@ def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> 
     return json.loads(response.text)
 
 
-def send_telegram_photo(token: str, chat_id: str, photo_url: str | None, caption: str) -> None:
-    caption = caption[:1024]
-    if photo_url:
+def build_post_html(data: dict, fallback_title: str, source_url: str) -> str:
+    raw_title = (data.get("title") or fallback_title or "خبر هوش مصنوعی").strip()
+    raw_body = (data.get("body") or "").strip()
+    raw_takeaway = (data.get("takeaway") or "").strip()
+
+    safe_title = html.escape(raw_title)
+    safe_body = html.escape(raw_body)
+    safe_takeaway = html.escape(raw_takeaway)
+
+    short_link = shorten_display_url(source_url)
+    source_part = (
+        f'🔗 <a href="{html.escape(short_link)}">منبع خبر</a>'
+        if short_link
+        else ""
+    )
+
+    sections = [f"<b>{safe_title}</b>"]
+    if safe_body:
+        sections.append(safe_body)
+    if safe_takeaway:
+        sections.append(f"<i>{safe_takeaway}</i>")
+    if source_part:
+        sections.append(source_part)
+
+    return "\n\n".join(sections)
+
+
+def send_telegram_photo(token: str, chat_id: str, photo_url: str | None, caption_html: str) -> None:
+    if photo_url and len(caption_html) <= 1024:
         resp = requests.post(
             f"https://api.telegram.org/bot{token}/sendPhoto",
-            data={"chat_id": chat_id, "photo": photo_url, "caption": caption},
+            data={
+                "chat_id": chat_id,
+                "photo": photo_url,
+                "caption": caption_html,
+                "parse_mode": "HTML",
+            },
             timeout=30,
         )
         if resp.status_code == 200:
             return
 
+    text_html = caption_html[:4096]
     resp = requests.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
-        data={"chat_id": chat_id, "text": caption, "disable_web_page_preview": False},
+        data={
+            "chat_id": chat_id,
+            "text": text_html,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": False,
+        },
         timeout=30,
     )
     resp.raise_for_status()
@@ -132,13 +208,13 @@ def main() -> None:
             summary = re.sub(r"<[^>]+>", " ", getattr(entry, "summary", "")).strip()
 
             data = summarize_with_gemini(title, summary, link, gemini_key)
-            caption = f"{data['caption']}\n\n🔗 {link}"
+            post_html = build_post_html(data, title, link)
 
             photo_url = extract_rss_image(entry) or search_pexels_image(
                 data.get("image_query", "artificial intelligence technology"), pexels_key
             )
 
-            send_telegram_photo(tg_token, tg_chat_id, photo_url, caption)
+            send_telegram_photo(tg_token, tg_chat_id, photo_url, post_html)
             seen.add(h)
             posted_count += 1
             break
