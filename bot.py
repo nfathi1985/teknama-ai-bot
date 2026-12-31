@@ -1,3 +1,43 @@
+import time
+
+def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> dict:
+    client = genai.Client(api_key=api_key)
+    prompt = f"""
+یک پست تلگرام فارسی بسیار روان، غیرکلیکی و حرفه‌ای برای ایرانیان داخل و خارج کشور بنویس.
+مطلب منبع:
+عنوان: {title}
+خلاصه: {summary[:1500]}
+لینک: {link}
+
+خروجی را دقیقاً به صورت JSON با کلیدهای زیر بده:
+- "title": تیتر کوتاه و جذاب (حداکثر ۹۰ کاراکتر، بدون تگ HTML)
+- "body": ۳ نکته کلیدی کوتاه با بولت "• " (بدون تگ HTML)
+- "takeaway": یک خط کوتاه با عنوان "فایده برای مخاطب داخل و خارج: ..." (بدون تگ HTML)
+"""
+    delays = (3, 7, 15)
+    for attempt, wait_sec in enumerate((*delays, None), start=1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+                config={"response_mime_type": "application/json"},
+            )
+            return json.loads(response.text)
+        except Exception as exc:
+            msg = str(exc)
+            is_temp = any(code in msg for code in ("503", "429", "UNAVAILABLE", "RESOURCE_EXHAUSTED"))
+            if is_temp and wait_sec is not None:
+                time.sleep(wait_sec)
+                continue
+            if is_temp:
+                clean_summary = summary[:400].strip()
+                return {
+                    "title": title[:90] or "خبر هوش مصنوعی",
+                    "body": f"• {clean_summary}" if clean_summary else "• جزئیات کامل در منبع خبر.",
+                    "takeaway": "فایده برای مخاطب داخل و خارج: اطلاع سریع از به‌روزرسانی‌های هوش مصنوعی.",
+                }
+            raise
+
 import hashlib
 import html
 import json
