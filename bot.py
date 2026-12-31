@@ -80,7 +80,7 @@ def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> 
 - "image_query": یک عبارت انگلیسی ۲ تا ۴ کلمه‌ای برای جستجوی عکس مرتبط در Pexels
 """
     response = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=prompt,
         config={"response_mime_type": "application/json"},
     )
