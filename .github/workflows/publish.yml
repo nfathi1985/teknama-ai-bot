@@ -1,4 +1,4 @@
-name: Publish RSS Digest to Telegram
+name:
 
 on:
   schedule:
