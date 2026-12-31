@@ -11,6 +11,7 @@ import requests
 from google import genai
 
 SEEN_FILE = Path("seen_links.json")
+DEFAULT_IMAGE_FILE = Path("assets/default.jpg")
 
 RSS_FEEDS = [
     "https://techcrunch.com/category/artificial-intelligence/feed/",
@@ -86,23 +87,6 @@ def extract_rss_image(entry) -> str | None:
     return clean_url(match.group(1)) if match else None
 
 
-def search_pexels_image(query: str, api_key: str | None) -> str | None:
-    if not api_key:
-        return None
-    resp = requests.get(
-        "https://api.pexels.com/v1/search",
-        headers={"Authorization": api_key},
-        params={"query": query, "per_page": 1, "orientation": "landscape"},
-        timeout=20,
-    )
-    if resp.status_code != 200:
-        return None
-    photos = resp.json().get("photos", [])
-    if not photos:
-        return None
-    return photos[0]["src"].get("large")
-
-
 def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> dict:
     client = genai.Client(api_key=api_key)
     prompt = f"""
@@ -116,7 +100,6 @@ def summarize_with_gemini(title: str, summary: str, link: str, api_key: str) -> 
 - "title": تیتر کوتاه و جذاب (حداکثر ۹۰ کاراکتر، بدون تگ HTML)
 - "body": ۳ نکته کلیدی کوتاه با بولت "• " (بدون تگ HTML)
 - "takeaway": یک خط کوتاه با عنوان "فایده برای مخاطب داخل و خارج: ..." (بدون تگ HTML)
-- "image_query": یک عبارت انگلیسی ۲ تا ۴ کلمه‌ای برای جستجوی عکس مرتبط در Pexels
 """
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
@@ -153,27 +136,55 @@ def build_post_html(data: dict, fallback_title: str, source_url: str) -> str:
     return "\n\n".join(sections)
 
 
-def send_telegram_photo(token: str, chat_id: str, photo_url: str | None, caption_html: str) -> None:
+def send_telegram_post(
+    token: str,
+    chat_id: str,
+    photo_url: str | None,
+    caption_html: str,
+) -> None:
+    # ۱) تلاش با URL عکس RSS
     if photo_url and len(caption_html) <= 1024:
-        resp = requests.post(
-            f"https://api.telegram.org/bot{token}/sendPhoto",
-            data={
-                "chat_id": chat_id,
-                "photo": photo_url,
-                "caption": caption_html,
-                "parse_mode": "HTML",
-            },
-            timeout=30,
-        )
-        if resp.status_code == 200:
-            return
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{token}/sendPhoto",
+                data={
+                    "chat_id": chat_id,
+                    "photo": photo_url,
+                    "caption": caption_html,
+                    "parse_mode": "HTML",
+                },
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                return
+        except requests.RequestException:
+            pass
 
-    text_html = caption_html[:4096]
+    # ۲) تلاش با فایل پیش‌فرض محلی در مخزن
+    if DEFAULT_IMAGE_FILE.exists() and len(caption_html) <= 1024:
+        try:
+            with DEFAULT_IMAGE_FILE.open("rb") as img_file:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendPhoto",
+                    data={
+                        "chat_id": chat_id,
+                        "caption": caption_html,
+                        "parse_mode": "HTML",
+                    },
+                    files={"photo": (DEFAULT_IMAGE_FILE.name, img_file, "image/jpeg")},
+                    timeout=30,
+                )
+            if resp.status_code == 200:
+                return
+        except requests.RequestException:
+            pass
+
+    # ۳) Fallback متنی
     resp = requests.post(
         f"https://api.telegram.org/bot{token}/sendMessage",
         data={
             "chat_id": chat_id,
-            "text": text_html,
+            "text": caption_html[:4096],
             "parse_mode": "HTML",
             "disable_web_page_preview": False,
         },
@@ -186,7 +197,6 @@ def main() -> None:
     gemini_key = os.environ["GEMINI_API_KEY"]
     tg_token = os.environ["TELEGRAM_BOT_TOKEN"]
     tg_chat_id = os.environ["TELEGRAM_CHANNEL_ID"]
-    pexels_key = os.environ.get("PEXELS_API_KEY")
 
     seen = load_seen()
     posted_count = 0
@@ -209,12 +219,9 @@ def main() -> None:
 
             data = summarize_with_gemini(title, summary, link, gemini_key)
             post_html = build_post_html(data, title, link)
+            photo_url = extract_rss_image(entry)
 
-            photo_url = extract_rss_image(entry) or search_pexels_image(
-                data.get("image_query", "artificial intelligence technology"), pexels_key
-            )
-
-            send_telegram_photo(tg_token, tg_chat_id, photo_url, post_html)
+            send_telegram_post(tg_token, tg_chat_id, photo_url, post_html)
             seen.add(h)
             posted_count += 1
             break
